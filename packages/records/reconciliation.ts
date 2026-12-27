@@ -1,10 +1,11 @@
 import type { JsonValue } from "../capabilities/contracts.ts";
-import type { CompanyRecordsStore } from "../state-store/records.ts";
+import type { CompanyRecordsStore, RecordProjectionMutation } from "../state-store/records.ts";
 import type { RecordObjectVersion, RecordReconciliationReceipt, RecordSourceEvent } from "./contracts.ts";
 import { projectionRecordId, recordDigest, recordVersionId } from "./identity.ts";
 import { projectRecord } from "./projection.ts";
 import { CompanyRecordsRegistry } from "./registry.ts";
 import {
+  applyProjectionMutationBatches,
   DEFAULT_RECORD_SNAPSHOT_CONCURRENCY,
   mapRecordSnapshotWithBoundedConcurrency,
 } from "./synchronization.ts";
@@ -50,7 +51,17 @@ export async function reconcileRecordSnapshot(args: {
       receipt: { operation: "reconcile", run_id: args.runId },
     }));
     const observedIds = new Set(versions.map((version) => version.object_id));
+    const currentDigests = new Map((await store.listCurrentObjectDigests(args.instanceId, args.sourceId)).map((entry) => [entry.objectId, entry.digest]));
+    const refreshed: RecordProjectionMutation[] = [];
     const outcomes = await mapRecordSnapshotWithBoundedConcurrency(versions, concurrency, async (version) => {
+      if (currentDigests.get(version.object_id) === version.digest) {
+        for (const projection of registry.projectionsForRecordType(version.record_type)) {
+          const row = projectRecord({ projection, version, projectedAt: args.observedAt });
+          refreshed.push({ objectId: version.object_id, expectedVersionId: version.version_id, projectionId: projection.id,
+            recordId: projectionRecordId(projection.id, args.sourceId, version.object_id), ...(row ? { row } : {}) });
+        }
+        return { inserted: 0, unchanged: 1, repairedProjections: 0 };
+      }
       const event: RecordSourceEvent = {
         instance_id: args.instanceId,
         source_id: args.sourceId,
@@ -61,10 +72,8 @@ export async function reconcileRecordSnapshot(args: {
         ...(args.watermark ? { cursor: args.watermark } : {}),
         receipt: { operation: "reconcile", run_id: args.runId },
       };
-      const current = await store.getCurrentObjectVersion(args.instanceId, args.sourceId, version.object_id);
-      const unchanged = current?.digest === version.digest;
-      if (!unchanged) await store.appendSourceEvent(event);
-      const inserted = unchanged ? false : await store.putObjectVersion(version);
+      await store.appendSourceEvent(event);
+      const inserted = await store.putObjectVersion(version);
       let repairedProjections = 0;
       for (const projection of registry.projectionsForRecordType(version.record_type)) {
         const row = projectRecord({ projection, version, projectedAt: args.observedAt });
@@ -81,6 +90,8 @@ export async function reconcileRecordSnapshot(args: {
       }
       return { inserted: inserted ? 1 : 0, unchanged: inserted ? 0 : 1, repairedProjections };
     });
+
+    const refreshedProjections = await applyProjectionMutationBatches({ store, instanceId: args.instanceId, sourceId: args.sourceId, mutations: refreshed });
 
     const currentObjectIds = await store.listCurrentObjectIds(args.instanceId, args.sourceId);
     const missingObjectIds = currentObjectIds.filter((objectId) => !observedIds.has(objectId));
@@ -136,7 +147,7 @@ export async function reconcileRecordSnapshot(args: {
     const unchanged = outcomes.reduce((total, outcome) => total + outcome.unchanged, 0);
     const deleted = deletionOutcomes.reduce((total, outcome) => total + outcome.deleted, 0);
     const repairedProjections = [...outcomes, ...deletionOutcomes]
-      .reduce((total, outcome) => total + outcome.repairedProjections, 0);
+      .reduce((total, outcome) => total + outcome.repairedProjections, refreshedProjections);
     if (args.watermark) await store.setWatermark(args.instanceId, args.sourceId, args.watermark, args.observedAt);
     const receipt: RecordReconciliationReceipt = {
       instance_id: args.instanceId,

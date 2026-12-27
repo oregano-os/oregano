@@ -8,6 +8,8 @@ import { sha256 } from "../canonical.ts";
 
 export interface WorkflowRecordSyncConfiguration {
   intervalMinutes: number;
+  /** Cadence while no enabled run executes or waits for a newer scan; absent keeps intervalMinutes at all times. */
+  idleIntervalMinutes?: number;
   targets: Array<{ artifactHash: string; sourceIds: string[] }>;
 }
 
@@ -15,8 +17,12 @@ export function parseWorkflowRecordSyncConfiguration(value: unknown): WorkflowRe
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("recordSync must be an object");
   const input = value as Record<string, unknown>;
-  if (Object.keys(input).some((key) => !["intervalMinutes", "targets"].includes(key)) || !Number.isInteger(input.intervalMinutes)
+  if (Object.keys(input).some((key) => !["intervalMinutes", "idleIntervalMinutes", "targets"].includes(key)) || !Number.isInteger(input.intervalMinutes)
     || Number(input.intervalMinutes) < 1 || Number(input.intervalMinutes) > 1440) throw new Error("recordSync requires an explicit polling interval between one minute and one day");
+  if (input.idleIntervalMinutes !== undefined && (!Number.isInteger(input.idleIntervalMinutes)
+    || Number(input.idleIntervalMinutes) < Number(input.intervalMinutes) || Number(input.idleIntervalMinutes) > 1440)) {
+    throw new Error("recordSync idle polling interval must be from its active interval to one day");
+  }
   if (!Array.isArray(input.targets) || !input.targets.length || input.targets.length > 100) throw new Error("recordSync requires bounded exact Artifact/source targets");
   const pairs = new Set<string>(), hashes = new Set<string>();
   const targets = input.targets.map((raw) => {
@@ -34,7 +40,8 @@ export function parseWorkflowRecordSyncConfiguration(value: unknown): WorkflowRe
     }
     return { artifactHash: target.artifactHash, sourceIds: [...sourceIds] };
   });
-  return { intervalMinutes: Number(input.intervalMinutes), targets };
+  return { intervalMinutes: Number(input.intervalMinutes),
+    ...(input.idleIntervalMinutes === undefined ? {} : { idleIntervalMinutes: Number(input.idleIntervalMinutes) }), targets };
 }
 
 export interface WorkflowRecordWorkerResult {
@@ -66,7 +73,11 @@ export class WorkflowRecordWorkers {
     const { artifact, store, timers, enabledWorkflowIds, recordSync, synchronizeSource } = this.#args;
     const result: WorkflowRecordWorkerResult = { ok: true, enabled: !!recordSync && enabledWorkflowIds.length > 0, claimed: false, synchronized: 0, skipped: 0, continued: false, errors: [] };
     if (!result.enabled || !recordSync) return result;
-    const now = this.#now(), interval = recordSync.intervalMinutes * 60_000;
+    // An executing run, or one waiting for a scan newer than its own instant, restores
+    // the active cadence. Its bounded wait must never depend on the next idle boundary.
+    const idle = recordSync.idleIntervalMinutes !== undefined
+      && !await store.hasRecordDemand({ instanceId: artifact.instance.id, workflowIds: enabledWorkflowIds });
+    const now = this.#now(), interval = (idle ? recordSync.idleIntervalMinutes! : recordSync.intervalMinutes) * 60_000;
     const dueAt = new Date(Math.floor(Date.parse(now) / interval) * interval).toISOString();
     const targets = recordSync.targets.flatMap((target) => target.sourceIds.map((sourceId) => ({ artifactHash: target.artifactHash, sourceId })));
     const configDigest = sha256({ artifact: artifact.artifactHash, recordSync, enabledWorkflowIds });

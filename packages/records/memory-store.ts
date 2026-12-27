@@ -7,7 +7,7 @@ import type {
   RecordSourceEvent,
   RecordSyncReceipt,
 } from "./contracts.ts";
-import type { CompanyRecordsStore, ProjectionPage, RecordReadSnapshot } from "../state-store/records.ts";
+import type { CompanyRecordsStore, ProjectionPage, RecordObjectDigest, RecordProjectionMutation, RecordReadSnapshot } from "../state-store/records.ts";
 
 const key = (...parts: string[]) => parts.join("\0");
 
@@ -56,6 +56,22 @@ export class InMemoryCompanyRecordsStore implements CompanyRecordsStore {
   async listCurrentObjectIds(instanceId: string, sourceId: string): Promise<string[]> {
     const prefix = key(instanceId, sourceId, "");
     return [...this.currentObjects.keys()].filter((item) => item.startsWith(prefix)).map((item) => item.slice(prefix.length)).sort();
+  }
+
+  async listCurrentObjectDigests(instanceId: string, sourceId: string): Promise<RecordObjectDigest[]> {
+    const prefix = key(instanceId, sourceId, "");
+    return [...this.currentObjects].filter(([item]) => item.startsWith(prefix)).flatMap(([item, versionId]) => {
+      const version = this.objectVersions.get(key(instanceId, sourceId, versionId));
+      return version ? [{ objectId: item.slice(prefix.length), versionId, digest: version.digest }] : [];
+    });
+  }
+
+  async applyProjectionMutationsIfCurrent(args: { instanceId: string; sourceId: string; mutations: RecordProjectionMutation[] }): Promise<number> {
+    let applied = 0;
+    for (const mutation of args.mutations) {
+      if (await this.applyProjectionMutationIfCurrent({ instanceId: args.instanceId, sourceId: args.sourceId, ...mutation })) applied += 1;
+    }
+    return applied;
   }
 
   async applyProjectionMutationIfCurrent(args: {

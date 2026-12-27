@@ -1,0 +1,57 @@
+version: 3
+plan_id: records-demand-polling-2026-12-27
+created: "2026-12-27"
+title: Release Core 0.18.0 with demand-aware Records polling and batched projection refresh
+objective: Reduce continuous database and provider work while no workflow needs a newer Records scan, without delaying waiting runs or weakening freshness, membership and version fencing.
+non_goals:
+  - Delete or migrate retained evidence, or change business schedules and recipients.
+  - Cancel, resume or otherwise repair blocked workflow runs.
+  - Make idle scheduler invocations independent of the Company Database.
+placement: core
+change_class: security
+files_expected:
+  - package.json
+  - packages/records/synchronization.ts
+  - packages/records/reconciliation.ts
+  - packages/records/generation-store.ts
+  - packages/records/memory-store.ts
+  - packages/state-store/records.ts
+  - packages/state-store/workflow-engine.ts
+  - packages/state-postgres/records-store.ts
+  - packages/state-postgres/workflow-store.ts
+  - packages/runtime/workflow-engine/memory-store.ts
+  - packages/runtime/workflow-engine/record-workers.ts
+  - packages/testkit/fixtures/workflow-engine-postgres.test.ts
+  - packages/testkit/tests/**
+  - packages/cli/tests/**
+  - packages/testkit/fixtures/*/.companyos/compatibility.yaml
+  - docs/operations/vercel-workflow-runner.md
+  - docs/operations/workflow-engine.md
+  - docs/_generated/**
+  - .oregano/changes/2026-12-27-records-demand-polling.yaml
+tests:
+  - packages/testkit/tests/company-records-foundation.test.ts
+  - packages/testkit/tests/workflow-record-workers.test.ts
+  - packages/testkit/tests/record-query-postgres.test.ts
+  - packages/testkit/tests/workflow-engine-postgres.test.ts
+documentation_impact:
+  required: true
+  affected_documents: [operations.vercel-workflow-runner, operations.workflow-engine]
+architecture:
+  placement:
+    core: Decide the polling cadence from durable run state and refresh unchanged projections in bounded, individually fenced batches.
+    packages: Existing source adapters and workflow contracts remain unchanged.
+    workspace: Retain company sources, projections, freshness bounds and business schedule declarations.
+    instance: Optionally set recordSync.idleIntervalMinutes in the reviewed deployment configuration. Behavior is unchanged when it is absent.
+  mechanisms_extended:
+    - mechanism: company-records
+      reason: Reuse complete inventory receipts and current-version fencing while replacing repeated single-object statements.
+    - mechanism: timers-and-business-time
+      reason: Reuse the durable poll timer and continuation cursor; only the selection of its interval depends on run state.
+  new_core_mechanisms: []
+  boundary_assertions:
+    company_values_in_core: false
+    secrets_in_git: false
+    public_fixtures: synthetic-only
+  core_reusability: Any Company Instance that polls Records sources benefits without provider-specific or company-specific policy.
+rollback: Remove recordSync.idleIntervalMinutes from the Instance configuration, then deploy the previous Core and Workspace pair. Database schema and retained evidence are unchanged.

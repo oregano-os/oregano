@@ -152,3 +152,48 @@ test("equivalent retained source generations share a poll receipt but changed pr
   await synchronize(changed, "fixture-items", "job-d", "poll-two");
   assert.equal(reads, 3, "a changed projection requires its own materialization proof");
 });
+
+test("an idle cadence is optional, bounded and never faster than the active cadence", () => {
+  const base = { intervalMinutes: 5, targets: [{ artifactHash: "a".repeat(64), sourceIds: ["fixture-items"] }] };
+  assert.equal(Object.hasOwn(parseWorkflowRecordSyncConfiguration(base)!, "idleIntervalMinutes"), false);
+  assert.deepEqual(parseWorkflowRecordSyncConfiguration({ ...base, idleIntervalMinutes: 15 }), { ...base, idleIntervalMinutes: 15 });
+  for (const idleIntervalMinutes of [0, 4, 1.5, 1441, "15", null]) {
+    assert.throws(() => parseWorkflowRecordSyncConfiguration({ ...base, idleIntervalMinutes }), /idle/);
+  }
+});
+
+test("idle polling is sparse, while a run waiting for a newer scan is served on the next active poll", async () => {
+  const h = engineFixture(), calls: string[] = [];
+  let pending = false;
+  h.store.hasRecordDemand = async (args) => {
+    assert.deepEqual(args, { instanceId: h.artifact.instance.id, workflowIds: ["friday-close"] });
+    return pending;
+  };
+  const recordSync = { intervalMinutes: 1, idleIntervalMinutes: 15, targets: [{ artifactHash: h.artifact.artifactHash, sourceIds: Array.from({ length: 4 }, (_, i) => `source-${i}`) }] };
+  const at = async (instant: string) => {
+    h.now = instant;
+    return new WorkflowRecordWorkers({ artifact: h.artifact, store: h.store, timers: h.timers, recordSync, enabledWorkflowIds: ["friday-close"],
+      clock: () => h.now, synchronizeSource: async (_artifact, sourceId) => { calls.push(sourceId); return { synthetic: true }; } }).run();
+  };
+  await at("2030-01-04T14:30:00.000Z"); assert.equal(calls.length, 3);
+  await at("2030-01-04T14:31:00.000Z"); assert.equal(calls.length, 4, "an idle poll still finishes its continuation");
+  for (let minute = 32; minute < 40; minute++) await at(`2030-01-04T14:${minute}:00.000Z`);
+  assert.equal(calls.length, 4, "no work is repeated while idle");
+  pending = true; await at("2030-01-04T14:40:00.000Z"); assert.equal(calls.length, 7, "demand does not wait for the idle boundary");
+  pending = false; await at("2030-01-04T14:41:00.000Z"); assert.equal(calls.length, 8, "a demanded poll completes after demand ends");
+  await at("2030-01-04T14:42:00.000Z"); assert.equal(calls.length, 8);
+  await at("2030-01-04T14:45:00.000Z"); assert.equal(calls.length, 11, "the next idle boundary polls normally");
+});
+
+test("without an idle cadence the worker keeps its configured interval and asks for no demand", async () => {
+  const h = engineFixture(); let reads = 0;
+  h.store.hasRecordDemand = async () => { throw new Error("Demand must not be read"); };
+  for (const minute of [30, 31, 32]) {
+    h.now = `2030-01-04T14:${minute}:00.000Z`;
+    const result = await new WorkflowRecordWorkers({ artifact: h.artifact, store: h.store, timers: h.timers, enabledWorkflowIds: ["friday-close"],
+      recordSync: { intervalMinutes: 1, targets: [{ artifactHash: h.artifact.artifactHash, sourceIds: ["source-one"] }] },
+      clock: () => h.now, synchronizeSource: async () => { reads++; return { synthetic: true }; } }).run();
+    assert.equal(result.ok, true);
+  }
+  assert.equal(reads, 3);
+});

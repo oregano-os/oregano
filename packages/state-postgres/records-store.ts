@@ -275,6 +275,53 @@ export function createPostgresCompanyRecordsStore(): CompanyRecordsStore {
       return rows[0]?.applied === true;
     },
 
+    async listCurrentObjectDigests(instanceId, sourceId) {
+      await ensureCompanyRecordsSchema();
+      const rows = await connection()`select c.object_id, c.version_id, v.digest from companyos_records.current_objects c
+        join companyos_records.object_versions v
+          on v.instance_id = c.instance_id and v.source_id = c.source_id and v.version_id = c.version_id
+        where c.instance_id = ${instanceId} and c.source_id = ${sourceId}`;
+      return rows.map((row) => ({ objectId: String(row.object_id), versionId: String(row.version_id), digest: String(row.digest) }));
+    },
+
+    async applyProjectionMutationsIfCurrent(args) {
+      if (!args.mutations.length) return 0;
+      await ensureCompanyRecordsSchema();
+      const input = JSON.stringify(args.mutations.map((mutation) => ({
+        object_id: mutation.objectId, version_id: mutation.expectedVersionId,
+        projection_id: mutation.projectionId, record_id: mutation.recordId,
+        ...(mutation.row ? { record_type: mutation.row.record_type, projected_at: mutation.row.projected_at, row_values: mutation.row.values } : {}),
+      })));
+      // Lock in one stable order so overlapping batches cannot deadlock each other.
+      const rows = await connection()`with input as materialized (
+          select * from jsonb_to_recordset(${input}::jsonb) as x(object_id text, version_id text,
+            projection_id text, record_id text, record_type text, projected_at timestamptz, row_values jsonb)
+        ), locked as materialized (
+          select object_id, version_id from companyos_records.current_objects
+          where instance_id = ${args.instanceId} and source_id = ${args.sourceId}
+            and object_id in (select object_id from input)
+          order by object_id for update
+        ), expected_current as materialized (
+          select input.* from input join locked using (object_id, version_id)
+        ), upserted as (
+          insert into companyos_records.projection_rows
+            (instance_id, projection_id, record_id, record_type, source_version_id, projected_at, values_json)
+          select ${args.instanceId}, projection_id, record_id, record_type, version_id, projected_at, row_values
+          from expected_current where row_values is not null
+          on conflict (instance_id, projection_id, record_id) do update
+            set record_type = excluded.record_type, source_version_id = excluded.source_version_id,
+                projected_at = excluded.projected_at, values_json = excluded.values_json
+          returning record_id
+        ), removed as (
+          delete from companyos_records.projection_rows p using expected_current e
+          where e.row_values is null and p.instance_id = ${args.instanceId}
+            and p.projection_id = e.projection_id and p.record_id = e.record_id
+          returning p.record_id
+        )
+        select count(*) as applied from expected_current`;
+      return Number(rows[0]?.applied ?? 0);
+    },
+
     async queryProjectionRows(args) {
       await ensureCompanyRecordsSchema();
       const filters = JSON.stringify(args.filters ?? {});

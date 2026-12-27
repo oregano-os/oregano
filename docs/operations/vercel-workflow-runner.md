@@ -11,7 +11,7 @@ providers:
   - slack
   - monday
   - postgres
-updated: 2026-09-17
+updated: 2026-12-27
 owners:
   - oregano-maintainers
 audience:
@@ -97,7 +97,8 @@ Example shape; replace all illustrative IDs and the hash:
   "activatedAt": "2030-01-01T00:00:00.000Z",
   "maxLatenessMinutes": 60,
   "recordSync": {
-    "intervalMinutes": 5,
+    "intervalMinutes": 1,
+    "idleIntervalMinutes": 15,
     "targets": [
       { "artifactHash": "<exact Artifact hash>", "sourceIds": ["work-items"] }
     ]
@@ -271,6 +272,20 @@ need a currently running or waiting execution of an enabled workflow in the
 same Instance. Terminal executions and disabled workflows do not keep their
 sources active. Removing a pair revokes future polling without deleting data.
 An already-started read can finish; revocation does not retract provider reads.
+
+`idleIntervalMinutes` is optional, from `intervalMinutes` to 1440. When present,
+the worker uses that slower cadence unless an enabled workflow run is executing
+or waits for a Records scan newer than its own instant. Such a run restores
+`intervalMinutes` on the next worker invocation, including outside business
+hours, because its wait is bounded to 15 minutes. Blocked runs need an operator
+and create no demand. Without the setting, `intervalMinutes` applies at all
+times. Choose an idle interval clearly below the shortest declared projection
+`max_age_minutes`: readers outside a workflow, such as a conversational Agent,
+see data as old as the idle interval and do not trigger a poll. Earlier Core
+versions reject the setting, so remove it before a rollback. Slower polling
+reduces provider reads and database work; the worker crons still query the
+database every minute and therefore do not by themselves allow an autosuspending
+database to suspend.
 
 The worker loads each source from exactly one non-secret Records snapshot in
 that Artifact. It reuses current provider credential qualification, generation

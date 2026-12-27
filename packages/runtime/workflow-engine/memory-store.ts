@@ -81,6 +81,10 @@ export class InMemoryWorkflowExecutionStore implements WorkflowExecutionStore {
     return [...this.#runs.values()].some((run) => run.instanceId === args.instanceId && run.artifactHash === args.artifactHash
       && args.workflowIds.includes(run.workflowId) && active(run));
   }
+  async hasRecordDemand(args: Parameters<WorkflowExecutionStore["hasRecordDemand"]>[0]): Promise<boolean> {
+    return [...this.#runs.values()].some((run) => run.instanceId === args.instanceId && args.workflowIds.includes(run.workflowId)
+      && (run.state.status === "running" || (run.state.status === "waiting" && run.state.wait?.kind === "records" && !run.state.blocked)));
+  }
   async claim(args: Parameters<WorkflowExecutionStore["claim"]>[0]): Promise<WorkflowRun | undefined> {
     validateWorkflowLease(args);
     const run = this.#runs.get(key(args.instanceId, args.runId));

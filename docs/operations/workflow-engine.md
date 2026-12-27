@@ -6,7 +6,7 @@ status: approved
 authority: canonical
 language: en
 implementation_scope: general
-updated: 2026-09-17
+updated: 2026-12-27
 owners:
   - oregano-maintainers
 audience:
@@ -742,8 +742,12 @@ cached.
 Polling unchanged normalized objects records a complete scan receipt without
 adding per-object change events. Projection repair, freshness, membership,
 watermarks and deletion reconciliation remain enabled. Projection writes still
-refresh observation timestamps; this release does not eliminate all per-object
-database operations.
+refresh observation timestamps, because freshness is evaluated from them.
+Synchronization and reconciliation read the current object digests once per
+source and refresh unchanged projections in statements of at most 100 rows. Each
+row keeps its own current-version fence, so a newer concurrent event is never
+overwritten and does not affect the rest of its batch. Only new or changed
+objects use individual statements.
 
 A workflow Records poll reuses a successful durable receipt across targets only
 when Instance, qualified source generation and projection declarations match

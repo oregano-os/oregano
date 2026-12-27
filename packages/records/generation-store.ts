@@ -56,6 +56,12 @@ export function createRecordGenerationStore(registry: CompanyRecordsRegistry, st
       sourceId: source(args.sourceId), projectionId: projection(args.projectionId), recordId: record(args.sourceId, args.recordId),
       ...(args.row ? { row: { ...args.row, projection_id: projection(args.row.projection_id), record_id: record(args.sourceId, args.row.record_id) } } : {}),
     }),
+    listCurrentObjectDigests: (instanceId, sourceId) => store.listCurrentObjectDigests(instanceId, source(sourceId)),
+    applyProjectionMutationsIfCurrent: (args) => store.applyProjectionMutationsIfCurrent({ ...args, sourceId: source(args.sourceId),
+      mutations: args.mutations.map((mutation) => ({ ...mutation, projectionId: projection(mutation.projectionId), recordId: record(args.sourceId, mutation.recordId),
+        ...(mutation.row ? { row: { ...mutation.row, projection_id: projection(mutation.row.projection_id), record_id: record(args.sourceId, mutation.row.record_id) } } : {}),
+      })),
+    }),
     async queryProjectionRows(args) {
       const definition = registry.projection(args.projectionId);
       const result = await snapshot({ ...args, sourceIds: definition.source_ids ?? registry.sourceForRecordType(definition.record_type).map((value) => value.id), limit: MAX_RECORD_QUERY_ROWS });
