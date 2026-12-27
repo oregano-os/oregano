@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
-import { neonConfig } from "@neondatabase/serverless";
+import { neon, neonConfig } from "@neondatabase/serverless";
 import { createPostgresWorkflowExecutionStore } from "../../state-postgres/workflow-store.ts";
 import { createPostgresStateStore } from "../../state-postgres/store.ts";
 import { createPostgresDurableTimerStore } from "../../state-postgres/durable-timer-store.ts";
@@ -125,6 +125,23 @@ test("Postgres Records worker checks current historical execution eligibility an
   assert.equal(await createPostgresWorkflowExecutionStore().hasActiveArtifact(scope), true);
   assert.equal(await h.store.hasActiveArtifact({ ...scope, workflowIds: [] }), false);
   assert.equal(await h.store.hasActiveArtifact({ ...scope, instanceId: "another-instance" }), false);
+  // Demand must agree with the in-memory contract for each persisted run state.
+  const demandScope = { instanceId: h.artifact.instance.id, workflowIds: scope.workflowIds };
+  const sql = neon(process.env.DATABASE_URL!);
+  const persisted = (await h.store.read(h.artifact.instance.id, run.runId))!.state;
+  const demandFor = async (state: unknown) => {
+    await sql`update companyos.workflow_executions set state_json = ${JSON.stringify(state)}::jsonb where instance_id = ${h.artifact.instance.id} and run_id = ${run.runId}`;
+    return createPostgresWorkflowExecutionStore().hasRecordDemand(demandScope);
+  };
+  const { blocked: _blocked, wait: _wait, ...base } = persisted as any;
+  const recordsWait = { stepId: "synthetic", kind: "records", dueAt: h.now, timerId: "synthetic" };
+  assert.equal(await demandFor({ ...base, status: "running" }), true);
+  assert.equal(await demandFor({ ...base, status: "waiting", wait: recordsWait }), true);
+  assert.equal(await h.store.hasRecordDemand({ ...demandScope, workflowIds: [] }), false);
+  assert.equal(await h.store.hasRecordDemand({ ...demandScope, instanceId: "another-instance" }), false);
+  assert.equal(await demandFor({ ...base, status: "waiting", wait: { ...recordsWait, kind: "decision" } }), false);
+  assert.equal(await demandFor({ ...base, status: "waiting", wait: recordsWait, blocked: { reason: "synthetic" } }), false);
+  await demandFor(persisted);
   const updated = structuredClone(h.artifact); updated.provenance.workspaceCommit = sha256(randomUUID()).slice(0, 40); rehash(updated);
   const reads: string[] = [];
   const worker = () => new WorkflowRecordWorkers({ artifact: updated, store: createPostgresWorkflowExecutionStore(), timers: h.timers, clock: () => h.now,

@@ -1,5 +1,5 @@
 import type { JsonValue } from "../capabilities/contracts.ts";
-import type { CompanyRecordsStore } from "../state-store/records.ts";
+import type { CompanyRecordsStore, RecordProjectionMutation } from "../state-store/records.ts";
 import type { CompanyRecordSourceDeclaration } from "./contracts.ts";
 import { projectionRecordId } from "./identity.ts";
 import { projectRecord } from "./projection.ts";
@@ -11,6 +11,23 @@ import { MAX_RECORD_QUERY_ROWS, recordQueryInstant } from "./query.ts";
 
 export const DEFAULT_RECORD_SNAPSHOT_CONCURRENCY = 8;
 export const MAX_RECORD_SNAPSHOT_CONCURRENCY = 32;
+/** Bounds one statement's row locks and payload while an unchanged inventory is refreshed. */
+export const RECORD_PROJECTION_BATCH_SIZE = 100;
+
+export async function applyProjectionMutationBatches(args: {
+  store: CompanyRecordsStore; instanceId: string; sourceId: string; mutations: RecordProjectionMutation[];
+}): Promise<number> {
+  let applied = 0;
+  // Neighbouring mutations usually share database pages. Spreading them over the
+  // batches lets each statement reuse the row space released by the previous one;
+  // contiguous batches would rewrite indexes and multiply write volume.
+  const batches = Math.ceil(args.mutations.length / RECORD_PROJECTION_BATCH_SIZE);
+  for (let batch = 0; batch < batches; batch += 1) {
+    applied += await args.store.applyProjectionMutationsIfCurrent({ instanceId: args.instanceId, sourceId: args.sourceId,
+      mutations: args.mutations.filter((_, index) => index % batches === batch) });
+  }
+  return applied;
+}
 
 export async function mapRecordSnapshotWithBoundedConcurrency<T, R>(
   values: readonly T[],
@@ -88,18 +105,30 @@ export async function synchronizeRecordSnapshot(args: {
   if (!claimed) throw new Error(`Record source '${source.id}' already has an active synchronization lease`);
   const service = new CompanyRecordsService({ instanceId, registry, store, now: () => new Date(inventory.observed_at) });
   try {
+    // One digest listing replaces a read per object. The version fence on every
+    // mutation, not this listing, decides whether an observation is still current.
+    const currentDigests = new Map((await store.listCurrentObjectDigests(instanceId, source.id)).map((entry) => [entry.objectId, entry.digest]));
+    const projections = registry.projectionsForRecordType(source.record_type);
+    const refreshed: RecordProjectionMutation[] = [];
     const outcomes = await mapRecordSnapshotWithBoundedConcurrency(inventory.objects, concurrency, async (raw) => {
       const receipt: Record<string, JsonValue> = { operation: "sync", run_id: runId, inventory_digest: inventory.receipt.inventory_digest ?? "unavailable" };
       const normalized = registry.normalize({ instanceId, source, raw, observedAt: inventory.observed_at, receipt });
-      const current = await store.getCurrentObjectVersion(instanceId, source.id, normalized.object_id);
+      const currentDigest = currentDigests.get(normalized.object_id);
       // Complete scan receipts evidence unchanged observations; they are not new source changes.
-      const unchanged = current?.digest === normalized.digest;
-      const ingested = unchanged ? { duplicate: true } : await service.ingest({
+      if (currentDigest === normalized.digest) {
+        for (const projection of projections) {
+          const row = projectRecord({ projection, version: normalized, projectedAt: inventory.observed_at });
+          refreshed.push({ objectId: normalized.object_id, expectedVersionId: normalized.version_id, projectionId: projection.id,
+            recordId: projectionRecordId(projection.id, normalized.source_id, normalized.object_id), ...(row ? { row } : {}) });
+        }
+        return "unchanged" as const;
+      }
+      const ingested = await service.ingest({
         event: {
           source_id: source.id,
           event_id: `sync:${runId}:${normalized.object_id}:${normalized.digest}`,
           object_id: normalized.object_id,
-          kind: current ? "updated" : "created",
+          kind: currentDigest !== undefined ? "updated" : "created",
           observed_at: inventory.observed_at,
           receipt,
         },
@@ -107,8 +136,8 @@ export async function synchronizeRecordSnapshot(args: {
         receipt,
       });
       if (ingested.duplicate) {
-        if (!unchanged) await store.putObjectVersion(normalized);
-        for (const projection of registry.projectionsForRecordType(normalized.record_type)) {
+        await store.putObjectVersion(normalized);
+        for (const projection of projections) {
           const row = projectRecord({ projection, version: normalized, projectedAt: inventory.observed_at });
           await store.applyProjectionMutationIfCurrent({
             instanceId,
@@ -121,8 +150,9 @@ export async function synchronizeRecordSnapshot(args: {
           });
         }
       }
-      return current?.digest === normalized.digest ? "unchanged" as const : "inserted" as const;
+      return "inserted" as const;
     });
+    await applyProjectionMutationBatches({ store, instanceId, sourceId: source.id, mutations: refreshed });
     const inserted = outcomes.filter((outcome) => outcome === "inserted").length;
     const unchanged = outcomes.length - inserted;
     await store.setWatermark(instanceId, source.id, inventory.watermark, inventory.observed_at);

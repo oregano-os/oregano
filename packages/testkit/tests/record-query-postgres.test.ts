@@ -252,3 +252,37 @@ test("Postgres evidence history retains immutable versions under exact source ge
   await assert.rejects(service.history({ ...query, subject: { ...subject, group_ids: [] } }), /access denied/);
   assert.deepEqual(await createPostgresCompanyRecordsStore().readHistory({ instanceId, sourceId: source.id, from: query.from, to: instant, limit: 10 }), []);
 });
+
+test("Postgres batched projection refresh matches the single mutation and fences every object independently", { skip }, async () => {
+  const instanceId = `record-batch-${randomUUID()}`;
+  const store = createPostgresCompanyRecordsStore(), sql = neon(process.env.DATABASE_URL!);
+  const version = (objectId: string, versionId: string, observedAt: string) => ({ instance_id: instanceId, source_id: source.id, record_type: source.record_type,
+    object_id: objectId, version_id: versionId, digest: `digest-${versionId}`, observed_at: observedAt, deleted: false, values: { payload: { status: versionId } }, source_receipt: {} });
+  const row = (objectId: string, versionId: string, projectedAt = instant) => ({ instance_id: instanceId, projection_id: projection.id, record_id: `record-${objectId}`,
+    record_type: source.record_type, source_version_id: versionId, projected_at: projectedAt, values: { payload: { status: versionId, quote: "it's \"quoted\" \\ ü", none: null } } });
+  const mutation = (objectId: string, versionId: string, withRow = true) => ({ objectId, expectedVersionId: versionId, projectionId: projection.id,
+    recordId: `record-${objectId}`, ...(withRow ? { row: row(objectId, versionId) } : {}) });
+  for (const id of ["a", "b", "c"]) await store.putObjectVersion(version(id, `${id}-1`, "2031-02-01T16:00:00.000Z"));
+  assert.deepEqual((await store.listCurrentObjectDigests(instanceId, source.id)).sort((x, y) => x.objectId.localeCompare(y.objectId)),
+    ["a", "b", "c"].map((id) => ({ objectId: id, versionId: `${id}-1`, digest: `digest-${id}-1` })));
+  assert.deepEqual(await store.listCurrentObjectDigests("another-instance", source.id), []);
+  assert.equal(await store.applyProjectionMutationsIfCurrent({ instanceId, sourceId: source.id, mutations: [] }), 0);
+  assert.equal(await store.applyProjectionMutationsIfCurrent({ instanceId, sourceId: source.id, mutations: ["a", "b", "c"].map((id) => mutation(id, `${id}-1`)) }), 3);
+  const batched = (await store.queryProjectionRows({ instanceId, projectionId: projection.id, limit: 10 })).rows;
+  for (const id of ["a", "b", "c"]) await store.applyProjectionMutationIfCurrent({ instanceId, sourceId: source.id, ...mutation(id, `${id}-1`) });
+  assert.deepEqual(batched, (await store.queryProjectionRows({ instanceId, projectionId: projection.id, limit: 10 })).rows);
+
+  await store.putObjectVersion(version("a", "a-2", "2031-02-01T16:30:00.000Z"));
+  await store.applyProjectionMutationIfCurrent({ instanceId, sourceId: source.id, ...mutation("a", "a-2") });
+  const applied = await store.applyProjectionMutationsIfCurrent({ instanceId, sourceId: source.id,
+    mutations: [mutation("a", "a-1"), mutation("b", "b-1"), mutation("c", "c-1", false)] });
+  assert.equal(applied, 2, "the superseded observation is rejected without affecting its batch");
+  const rows = (await store.queryProjectionRows({ instanceId, projectionId: projection.id, limit: 10 })).rows;
+  assert.deepEqual(rows.map((value) => [value.record_id, value.source_version_id]), [["record-a", "a-2"], ["record-b", "b-1"]]);
+
+  const forward = ["a", "b", "c"].map((id) => mutation(id, id === "a" ? "a-2" : `${id}-1`));
+  await Promise.all(Array.from({ length: 12 }, (_, index) => store.applyProjectionMutationsIfCurrent({ instanceId, sourceId: source.id,
+    mutations: index % 2 ? forward : [...forward].reverse() })));
+  const count = await sql`select count(*)::int as value from companyos_records.projection_rows where instance_id = ${instanceId}`;
+  assert.equal(count[0]!.value, 3);
+});

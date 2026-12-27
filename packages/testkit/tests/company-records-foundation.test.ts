@@ -605,3 +605,91 @@ test("unchanged polls retain scan evidence and repair projections without new ch
   assert.equal(store.sourceEvents.size, 2);
   assert.equal(store.objectVersions.size, 2);
 });
+
+test("an unchanged inventory is read and refreshed in bounded batches, and only changed objects take the single-object path", async () => {
+  class CountingStore extends InMemoryCompanyRecordsStore {
+    singleReads = 0;
+    lists = 0;
+    batches: number[] = [];
+    firstBatch: string[] = [];
+    override async getCurrentObjectVersion(instanceId: string, sourceId: string, objectId: string) {
+      this.singleReads += 1;
+      return super.getCurrentObjectVersion(instanceId, sourceId, objectId);
+    }
+    override async listCurrentObjectDigests(instanceId: string, sourceId: string) {
+      this.lists += 1;
+      return super.listCurrentObjectDigests(instanceId, sourceId);
+    }
+    override async applyProjectionMutationsIfCurrent(args: Parameters<InMemoryCompanyRecordsStore["applyProjectionMutationsIfCurrent"]>[0]) {
+      if (!this.batches.length) this.firstBatch = args.mutations.slice(0, 3).map((mutation) => mutation.objectId);
+      this.batches.push(args.mutations.length);
+      return super.applyProjectionMutationsIfCurrent(args);
+    }
+  }
+  const { registry } = fixture();
+  const store = new CountingStore();
+  const raw = (index: number, name = `Item ${index}`) => ({ id: `item-${String(index).padStart(3, "0")}`, name, columns: { status: "active" } });
+  const synchronize = (run: string, observedAt: string, objects: ReturnType<typeof raw>[]) => synchronizeRecordSnapshot({
+    instanceId: "fixture-instance", source, registry, store, runId: run, leaseOwner: "worker", leaseToken: run,
+    leaseExpiresAt: "2030-02-01T12:00:00.000Z",
+    inventory: { complete: true, observed_at: observedAt, objects, watermark: run, receipt: { inventory_digest: run } },
+  });
+  const objects = Array.from({ length: 450 }, (_, index) => raw(index));
+  await synchronize("sync-1", "2030-02-01T10:00:00.000Z", objects);
+  assert.equal(store.sourceEvents.size, 450);
+  store.lists = 0; store.batches = [];
+
+  const unchanged = await synchronize("sync-2", "2030-02-01T10:15:00.000Z", objects);
+  assert.equal(unchanged.unchanged, 450); assert.equal(unchanged.inserted, 0);
+  assert.equal(store.singleReads, 0); assert.equal(store.lists, 1);
+  assert.deepEqual(store.batches, [90, 90, 90, 90, 90]);
+  assert.deepEqual(store.firstBatch, ["item-000", "item-005", "item-010"], "neighbouring rows are spread over the batches");
+  assert.equal(store.sourceEvents.size, 450, "unchanged objects are not change events");
+  assert.ok([...store.projectionRows.values()].every((row) => row.projected_at === "2030-02-01T10:15:00.000Z"), "freshness evidence still advances");
+
+  const changed = await synchronize("sync-3", "2030-02-01T10:30:00.000Z", [raw(0, "Renamed"), ...objects.slice(1)]);
+  assert.equal(changed.inserted, 1); assert.equal(changed.unchanged, 449);
+  assert.equal(store.sourceEvents.size, 451);
+  assert.equal([...store.projectionRows.values()].filter((row) => row.values.title === "Renamed").length, 1);
+});
+
+test("a newer concurrent event survives the batched refresh of an older unchanged observation", async () => {
+  class InterleavingStore extends InMemoryCompanyRecordsStore {
+    beforeBatch?: () => Promise<unknown>;
+    override async applyProjectionMutationsIfCurrent(args: Parameters<InMemoryCompanyRecordsStore["applyProjectionMutationsIfCurrent"]>[0]) {
+      const callback = this.beforeBatch; this.beforeBatch = undefined; await callback?.();
+      return super.applyProjectionMutationsIfCurrent(args);
+    }
+  }
+  const { registry } = fixture();
+  const store = new InterleavingStore();
+  const args = (run: string, observedAt: string) => ({ instanceId: "fixture-instance", source, registry, store, runId: run, leaseOwner: "worker", leaseToken: run,
+    leaseExpiresAt: "2030-02-01T12:00:00.000Z", inventory: { complete: true as const, observed_at: observedAt, watermark: run, receipt: { inventory_digest: run },
+      objects: [{ id: "item-1", name: "Old title", columns: { status: "active" } }] } });
+  await synchronizeRecordSnapshot(args("sync-1", "2030-02-01T09:00:00.000Z"));
+  const service = new CompanyRecordsService({ instanceId: "fixture-instance", registry, store, now: () => new Date("2030-02-01T09:30:00.000Z") });
+  store.beforeBatch = () => service.ingest({ event: { source_id: source.id, event_id: "newer-event", object_id: "item-1", kind: "updated",
+    observed_at: "2030-02-01T09:30:00.000Z", receipt: { delivery: "fixture" } }, raw: { id: "item-1", name: "Newer title", columns: { status: "active" } } });
+  await synchronizeRecordSnapshot(args("sync-2", "2030-02-01T09:15:00.000Z"));
+  assert.equal([...store.projectionRows.values()][0]?.values.title, "Newer title");
+});
+
+test("an unchanged reconciliation uses the same batched refresh and reports every repaired projection", async () => {
+  class CountingStore extends InMemoryCompanyRecordsStore {
+    singleReads = 0;
+    override async getCurrentObjectVersion(instanceId: string, sourceId: string, objectId: string) {
+      this.singleReads += 1;
+      return super.getCurrentObjectVersion(instanceId, sourceId, objectId);
+    }
+  }
+  const { registry } = fixture();
+  const store = new CountingStore();
+  const objects = Array.from({ length: 30 }, (_, index) => ({ id: `item-${index}`, name: `Item ${index}`, columns: { status: "active" } }));
+  const reconcile = (runId: string, observedAt: string) => reconcileRecordSnapshot({ instanceId: "fixture-instance", sourceId: source.id, runId,
+    leaseOwner: "worker", leaseToken: runId, observedAt, leaseExpiresAt: "2030-02-01T12:00:00.000Z", objects, watermark: runId, registry, store });
+  await reconcile("reconcile-1", "2030-02-01T10:00:00.000Z");
+  store.projectionRows.clear();
+  const repaired = await reconcile("reconcile-2", "2030-02-01T10:15:00.000Z");
+  assert.equal(repaired.unchanged, 30); assert.equal(repaired.repaired_projections, 30); assert.equal(repaired.deleted, 0);
+  assert.equal(store.projectionRows.size, 30); assert.equal(store.sourceEvents.size, 30); assert.equal(store.singleReads, 0);
+});

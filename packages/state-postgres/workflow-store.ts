@@ -124,6 +124,15 @@ export function createPostgresWorkflowExecutionStore(options: { prepareArtifactS
         and state_json->>'status' in ('running', 'waiting')) as active`;
       return rows[0]?.active === true;
     },
+    async hasRecordDemand(args) {
+      await ensureWorkflowExecutionSchema();
+      const rows = await connection()`select exists(select 1 from companyos.workflow_executions
+        where instance_id = ${scoped(args.instanceId)}
+        and workflow_id in (select jsonb_array_elements_text(${JSON.stringify(args.workflowIds)}::jsonb))
+        and (state_json->>'status' = 'running' or (state_json->>'status' = 'waiting'
+          and state_json->'wait'->>'kind' = 'records' and state_json->'blocked' is null))) as demanded`;
+      return rows[0]?.demanded === true;
+    },
     async claim(args) {
       validateWorkflowLease(args);
       await ensureWorkflowExecutionSchema();

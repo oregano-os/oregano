@@ -188,6 +188,13 @@ export interface WorkflowExecutionStore {
   list(args: { instanceId: string; limit: number; status?: WorkflowMutableState["status"]; afterRunId?: string; activeOnly?: boolean }): Promise<WorkflowRun[]>;
   /** Current read eligibility, independent of listing pagination and retained terminal history. */
   hasActiveArtifact(args: { instanceId: string; artifactHash: string; workflowIds: readonly string[] }): Promise<boolean>;
+  /**
+   * True while an enabled run is executing or waits for a newer Records scan.
+   * Executing runs count because a due wait is briefly `running` when it is
+   * retried, at the same scheduler tick that decides whether to poll. Blocked
+   * runs need an operator and create no demand.
+   */
+  hasRecordDemand(args: { instanceId: string; workflowIds: readonly string[] }): Promise<boolean>;
   claim(args: { instanceId: string; runId: string; owner: string; token: string; now: string; expiresAt: string }): Promise<WorkflowRun | undefined>;
   release(args: { instanceId: string; runId: string; leaseToken: string }): Promise<boolean>;
   /** Atomically advances state, records its event and binds delivered conversations; stale leases cannot commit. */
